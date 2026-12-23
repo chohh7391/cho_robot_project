@@ -179,9 +179,9 @@ TEST(ChunkSmoother, NoSeedFromAnEmptyTimelineOrAcrossASpaceSwitch) {
 // ============================ AC12: no seed from a time the timeline no longer holds ==
 //
 // ema_seed() asks the timeline for its value at incoming.front().t - control_dt.
-// Since a splice prunes the played past (AC6: the last waypoint before `now` is
-// all that is kept of it), a chunk that arrives later than the splice period
-// after its observation asks for a time that is gone. The timeline then used to
+// Since a splice prunes the played past (AC6: what is kept of it starts at the
+// last waypoint before now - kSampleLag), a chunk that arrives later than that
+// and the splice period after its observation asks for a time that is gone. The timeline then used to
 // hand back its first waypoint's value -- a later time's value, reported as a
 // success (review draft D4). Now that is false, do not chain; anything at or
 // after the first waypoint is unchanged. All times are exact in binary.
@@ -220,12 +220,12 @@ ActionBuffer::Params linear_playback()
   return params;
 }
 
-// 1.0 .. 2.0 spliced at 1.0, then 1.25 .. 2.125 spliced 350 ms late at 1.6. AC6
-// keeps 1.5, the last waypoint before 1.6, and nothing earlier.
-void prune_at_1_6(ActionBuffer & buffer, const ActionSpace space)
+// 1.0 .. 2.0 spliced at 1.0, then 1.25 .. 2.125 spliced 450 ms late at 1.7. AC6
+// keeps 1.5, the last waypoint before 1.7 - kSampleLag, and nothing earlier.
+void prune_at_1_7(ActionBuffer & buffer, const ActionSpace space)
 {
   buffer.splice(line_chunk(1.0, kGrid, 9), space, 1.0, kGrid);
-  buffer.splice(line_chunk(1.25, kGrid, 8), space, 1.6, kGrid);
+  buffer.splice(line_chunk(1.25, kGrid, 8), space, 1.7, kGrid);
 }
 
 const char * name_of(const ActionSpace space)
@@ -237,7 +237,7 @@ TEST(ChunkSmoother, AC12_NoSeedFromBeforeWhatTheLastSpliceKept) {
   for (const ActionSpace space : {ActionSpace::kJoint, ActionSpace::kTask}) {
     SCOPED_TRACE(name_of(space));
     ActionBuffer buffer(linear_playback());
-    prune_at_1_6(buffer, space);
+    prune_at_1_7(buffer, space);
     ASSERT_NEAR(buffer.timeline().waypoints.front().t, 1.5, 1e-12);
 
     Waypoint seed;
@@ -257,7 +257,7 @@ TEST(ChunkSmoother, AC12_ASeedFromWhatWasKeptIsStillTheTimelinesValueThere) {
   for (const ActionSpace space : {ActionSpace::kJoint, ActionSpace::kTask}) {
     SCOPED_TRACE(name_of(space));
     ActionBuffer buffer(linear_playback());
-    prune_at_1_6(buffer, space);
+    prune_at_1_7(buffer, space);
     ASSERT_NEAR(buffer.timeline().waypoints.front().t, 1.5, 1e-12);
 
     Waypoint seed;
@@ -300,15 +300,14 @@ TEST(ChunkSmoother, AC12_NoSeedFromBeforeATimelineThatWasNeverPruned) {
 
 TEST(ChunkSmoother, AC12_AStreamChainsOnlyWhileItsLatencyLeavesTheSeedUnpruned) {
   // 16 Hz splices of 16-waypoint chunks on a 1/32 s grid, 10 s of them. Before
-  // splice i (at now_i) the timeline starts at the last waypoint before now_{i-1}
-  // = now_i - 1/16, and chunk i, observed at now_i - L, wants its seed at
-  // now_i - L - 1/32.
-  //   L = 1/64: the timeline starts at now_{i-1} - 1/64 = now_i - 5/64, the seed is
-  //             wanted at now_i - 3/64: inside, every chunk chains.
-  //   L = 3/32: the timeline starts at now_{i-1} - 1/32 = now_i - 3/32, the seed is
-  //             wanted at now_i - 4/32: pruned, no chunk chains. Inference slower
-  //             than the splice period leaves the filter unchained, not chained to
-  //             the wrong time.
+  // splice i (at now_i) the timeline starts at the last waypoint before
+  // now_{i-1} - kSampleLag = now_i - 0.1625, and chunk i, observed at now_i - L,
+  // wants its seed at now_i - L - 1/32.
+  //   L = 1/64: the seed is wanted at now_i - 3/64: inside, every chunk chains.
+  //   L = 7/32: the timeline starts at now_i - 6/32, the seed is wanted at
+  //             now_i - 8/32: pruned, no chunk chains. Inference slower than the
+  //             splice period and kSampleLag leaves the filter unchained, not
+  //             chained to the wrong time.
   constexpr double kPeriod = 1.0 / 16.0;
   constexpr double kStreamGrid = 1.0 / 32.0;
   constexpr int kChunkSize = 16;
@@ -317,7 +316,7 @@ TEST(ChunkSmoother, AC12_AStreamChainsOnlyWhileItsLatencyLeavesTheSeedUnpruned) 
     double latency;
     bool chains;
   };
-  const Case cases[] = {{1.0 / 64.0, true}, {3.0 / 32.0, false}};
+  const Case cases[] = {{1.0 / 64.0, true}, {7.0 / 32.0, false}};
   for (const Case & c : cases) {
     SCOPED_TRACE("latency=" + std::to_string(c.latency));
     ActionBuffer buffer(linear_playback());

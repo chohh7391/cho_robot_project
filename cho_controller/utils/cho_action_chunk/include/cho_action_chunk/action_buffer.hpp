@@ -207,6 +207,11 @@ public:
   // a double's resolution at ROS-time magnitudes (2.4e-7 s at 1.8e9 s).
   static constexpr double kCarryOnTolerance = 1e-6;
 
+  // How far behind a splice's `now` the timeline can still be sampled [s]. The
+  // host's control clock runs behind the arrival clock by up to the limiter's
+  // clock rebase, past which it starts again from it.
+  static constexpr double kSampleLag = 0.1;
+
   ActionBuffer() = default;
   explicit ActionBuffer(const Params & params) : params_(params)
   {

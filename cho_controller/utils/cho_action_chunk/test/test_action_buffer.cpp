@@ -1156,9 +1156,10 @@ TEST(ActionBuffer, AC5_EverySpliceOfAStreamIsSeamlessWhileBlendsOverlap) {
 
 // ========================================= AC6: splice keeps no stale prefix ==
 //
-// splice() keeps, of the waypoints already buffered, those still due (t >= now)
-// and the last one before now -- the origin of the segment `now` is in -- and
-// nothing older; `previous` likewise. Before, every waypoint ahead of the new
+// splice() keeps, of the waypoints already buffered, those at or after
+// now - kSampleLag (the control clock runs behind the arrivals' by up to that)
+// and the last one before it -- the origin of the segment that instant is in --
+// and nothing older; `previous` likewise. Before, every waypoint ahead of the new
 // chunk was kept, so the timeline grew by the past part of every chunk (about
 // 36k waypoints after 10 minutes at 15 Hz) and each splice copied all of it.
 
@@ -1169,6 +1170,9 @@ std::size_t count_before(const std::vector<Waypoint> & waypoints, const double n
            [now](const Waypoint & waypoint) {return waypoint.t < now;}));
 }
 
+// The instant everything older than which, but one waypoint, is dropped.
+double oldest(const double now) {return now - ActionBuffer::kSampleLag;}
+
 TEST(ActionBuffer, AC6_ASpliceKeepsOnlyTheLastPastWaypointAsTheSegmentOrigin) {
   ActionBuffer::Params params;
   params.interpolation = Interpolation::kLinear;
@@ -1178,12 +1182,14 @@ TEST(ActionBuffer, AC6_ASpliceKeepsOnlyTheLastPastWaypointAsTheSegmentOrigin) {
   // At 1.55, a chunk planned from 1.58: 100 .. 104 on 1.58 .. 1.98.
   buffer.splice(joint_ramp(1.58, 0.1, 5, 100.0, 1.0), ActionSpace::kJoint, 1.55, 0.1);
 
-  // 1.0 .. 1.4 are gone; 1.5 stays, as the origin of the segment 1.55 is in.
+  // 1.0 .. 1.3 are gone; 1.4 stays, as the origin of the segment 1.45 is in.
   const auto & waypoints = buffer.timeline().waypoints;
-  EXPECT_EQ(buffer.size(), 6u);
-  EXPECT_NEAR(waypoints.front().t, 1.5, 1e-12);
-  EXPECT_NEAR(waypoints.front().joints(0), 5.0, 1e-12);
-  EXPECT_EQ(count_before(waypoints, 1.55), 1u);
+  EXPECT_EQ(buffer.size(), 7u);
+  EXPECT_NEAR(waypoints.front().t, 1.4, 1e-12);
+  EXPECT_NEAR(waypoints.front().joints(0), 4.0, 1e-12);
+  EXPECT_EQ(count_before(waypoints, oldest(1.55)), 1u);
+  // A cycle on a clock behind the splice is still on the old segment.
+  EXPECT_NEAR(sampled_joint(buffer, 1.46), 4.6, 1e-9);
 
   // From now on the reference is what it was with the old prefix in place: the
   // 1.5 -> 1.58 segment, then the new chunk.
@@ -1202,15 +1208,15 @@ TEST(ActionBuffer, AC6_TheOutgoingTimelineIsPrunedTheSameWay) {
 
   // Outside any blend window: `previous` is the first chunk as of 1.55.
   buffer.splice(joint_ramp(1.55, 0.1, 10, 50.0, 0.0), ActionSpace::kJoint, 1.55, 0.1);
-  EXPECT_LE(count_before(buffer.timeline().previous, 1.55), 1u);
-  EXPECT_LE(count_before(buffer.timeline().waypoints, 1.55), 1u);
+  EXPECT_LE(count_before(buffer.timeline().previous, oldest(1.55)), 1u);
+  EXPECT_LE(count_before(buffer.timeline().waypoints, oldest(1.55)), 1u);
   EXPECT_LE(buffer.timeline().previous.size(), 12u);
   EXPECT_LE(buffer.size(), 12u);
 
   // Inside that blend window.
   buffer.splice(joint_ramp(1.62, 0.1, 10, 20.0, 0.0), ActionSpace::kJoint, 1.62, 0.1);
-  EXPECT_LE(count_before(buffer.timeline().previous, 1.62), 1u);
-  EXPECT_LE(count_before(buffer.timeline().waypoints, 1.62), 1u);
+  EXPECT_LE(count_before(buffer.timeline().previous, oldest(1.62)), 1u);
+  EXPECT_LE(count_before(buffer.timeline().waypoints, oldest(1.62)), 1u);
   EXPECT_LE(buffer.timeline().previous.size(), 12u);
   EXPECT_LE(buffer.size(), 12u);
 }
@@ -1243,6 +1249,9 @@ TEST(ActionBuffer, AC6_TenMinutesAt15HzKeepsTheTimelineAChunkLong) {
     params.interpolation = c.mode;
     ActionBuffer buffer(params);
 
+    // A chunk, what is kept behind `now`, and the blend's own knots.
+    const std::size_t bound = kChunkSize + 5 +
+      static_cast<std::size_t>(std::ceil(ActionBuffer::kSampleLag / c.grid));
     std::vector<Waypoint> last_chunk;
     double now = 0.0;
     for (int i = 0; i < kSplices; ++i) {
@@ -1257,10 +1266,10 @@ TEST(ActionBuffer, AC6_TenMinutesAt15HzKeepsTheTimelineAChunkLong) {
       }
       buffer.splice(chunk, ActionSpace::kJoint, now, c.grid);
       const Timeline & timeline = buffer.timeline();
-      ASSERT_LE(buffer.size(), kChunkSize + 2) << "splice " << i;
-      ASSERT_LE(timeline.previous.size(), kChunkSize + 2) << "splice " << i;
-      ASSERT_LE(count_before(timeline.waypoints, now), 1u) << "splice " << i;
-      ASSERT_LE(count_before(timeline.previous, now), 1u) << "splice " << i;
+      ASSERT_LE(buffer.size(), bound) << "splice " << i;
+      ASSERT_LE(timeline.previous.size(), bound) << "splice " << i;
+      ASSERT_LE(count_before(timeline.waypoints, oldest(now)), 1u) << "splice " << i;
+      ASSERT_LE(count_before(timeline.previous, oldest(now)), 1u) << "splice " << i;
       last_chunk = chunk;
     }
 
@@ -1318,8 +1327,7 @@ TEST(ActionBuffer, AC6_PruningDoesNotChangeTheReferenceFromNowOn) {
         }
       }
       const double now = splice_time(kSplices - 1);
-      EXPECT_EQ(long_history.size(), short_history.size());
-      EXPECT_EQ(count_before(long_history.timeline().waypoints, now), 1u);
+      EXPECT_EQ(count_before(long_history.timeline().waypoints, oldest(now)), 1u);
 
       for (int tick = 0; tick <= 500; ++tick) {
         const double t = now + 1e-3 * tick;
@@ -1625,4 +1633,36 @@ TEST(ActionBuffer, APolyFitChunkArrivingAfterTheHoldBlendsFromTheHold) {
   EXPECT_FALSE(buffer.timeline().previous_carries_on);
   EXPECT_NEAR(sampled_joint(buffer, 1.6), 0.15, 1e-12);
 }
+// A stream denser than the blend, sampled on a clock behind the arrivals (the
+// hosts' ChunkSessionClock): the rate stays the path's, never the zero of the
+// hold in front of the first waypoint kept.
+TEST(ActionBuffer, SampledBehindTheArrivalsKeepsTheRate)
+{
+  constexpr double kRate = 0.01, kSend = 0.008;
+  for (const double blend : {0.0, 0.1}) {
+    for (const double behind : {0.0, 0.004, 0.010, 0.030}) {
+      ActionBuffer::Params params;
+      params.blend_duration = blend;
+      ActionBuffer buffer(params);
+      for (int k = 0; k < 200; ++k) {
+        const double now = 100.0 + k * kSend;
+        std::vector<Waypoint> chunk(12);
+        for (std::size_t i = 0; i < chunk.size(); ++i) {
+          chunk[i].t = now + static_cast<double>(i) * kSend;
+          chunk[i].pose.translation().z() = kRate * (chunk[i].t - 100.0);
+        }
+        buffer.splice(chunk, ActionSpace::kTask, now, kSend);
+        if (k < 50) {continue;}
+        for (const double after : {0.0, 0.003, 0.007}) {
+          Reference out;
+          const double at = now + after - behind;
+          ASSERT_TRUE(sample_timeline(buffer.timeline(), at, out));
+          EXPECT_NEAR(out.twist(2), kRate, 0.01 * kRate) << "blend " << blend << " behind " << behind;
+          EXPECT_NEAR(out.pose.translation().z(), kRate * (at - 100.0), 1e-6);
+        }
+      }
+    }
+  }
+}
+
 }  // namespace

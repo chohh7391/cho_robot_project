@@ -350,16 +350,19 @@ std::vector<Waypoint>::const_iterator first_due(
     [](const Waypoint & waypoint, const double time) {return waypoint.t < time;});
 }
 
-// Drop the waypoints the reference has already played: everything before `now`
-// except the last such one, which is the origin of the segment `now` lies in.
-// Nothing at or after `now` reads an older waypoint -- a segment is drawn from
-// its two end waypoints and the slopes stored on them -- so sample(t) for any
-// t >= now is exactly what it was. Without this the timeline grew by a chunk's
+// Drop the waypoints the reference has already played: everything before
+// `now` - kSampleLag except the last such one, which is the origin of the
+// segment that instant lies in. Nothing at or after it reads an older waypoint
+// -- a segment is drawn from its two end waypoints and the slopes stored on
+// them -- so sample(t) for any t >= now - kSampleLag is exactly what it was.
+// `now` is the arrival on the node's clock, and the control cycle samples on a
+// clock that runs behind it (ChunkSessionClock): cut at `now` itself, a cycle
+// behind the kept waypoint sampled the hold in front of it, at rate zero. Without this the timeline grew by a chunk's
 // worth on every splice and was copied whole each time: ~36k waypoints after
 // ten minutes at 15 Hz.
 void drop_played(std::vector<Waypoint> & series, const double now)
 {
-  const auto due = first_due(series, now);
+  const auto due = first_due(series, now - ActionBuffer::kSampleLag);
   if (due - series.cbegin() > 1) {
     series.erase(series.cbegin(), due - 1);
   }
@@ -407,20 +410,25 @@ std::vector<Waypoint> emitted_outgoing(
   const std::vector<Waypoint> & series = timeline.waypoints;
   const auto due = first_due(series, now);
 
-  // Segment origin, so a control cycle stamped just before `now` still samples a
-  // moving curve rather than the hold in front of its first knot: the last
-  // waypoint before `now`, else the running blend's start, else one blend
-  // duration back.
+  // Segment origin, so a control cycle on a clock behind `now` (by up to
+  // kSampleLag) still samples a moving curve rather than the hold in front of
+  // its first knot: the last waypoint before that instant or the oldest kept,
+  // else the running blend's start, else one blend duration back.
   double origin = now - fallback_span;
+  auto played = due;
   if (due != series.cbegin()) {
-    origin = (due - 1)->t;
+    played = first_due(series, now - ActionBuffer::kSampleLag);
+    if (played != series.cbegin()) {--played;}
+    origin = played->t;
+    ++played;
   } else if (timeline.blend_start < now) {
     origin = timeline.blend_start;
   }
 
   std::vector<Waypoint> outgoing;
-  outgoing.reserve(static_cast<std::size_t>(series.cend() - due) + 3);
+  outgoing.reserve(static_cast<std::size_t>(series.cend() - played) + 3);
   outgoing.push_back(emitted_knot(timeline, origin));
+  for (; played < due; ++played) {outgoing.push_back(emitted_knot(timeline, played->t));}
   outgoing.push_back(emitted_knot(timeline, now));
   for (auto waypoint = due; waypoint != series.cend(); ++waypoint) {
     if (!(waypoint->t > now)) {continue;}
